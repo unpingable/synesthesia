@@ -190,7 +190,7 @@ impl TemporalModel {
             .or(event.target.as_deref())
             .unwrap_or(&event.category);
         let lane = stable_hash(lane_material.as_bytes());
-        self.spawn_particles(&event, lane, flow, category);
+        self.spawn_particles(&event, event_count, lane, flow, category);
         if self.activity.len() == MAX_ACTIVITY {
             self.activity.pop_front();
         }
@@ -224,18 +224,35 @@ impl TemporalModel {
         }
     }
 
-    fn spawn_particles(&mut self, event: &NormalizedEvent, lane: u64, flow: u64, category: u64) {
+    fn spawn_particles(
+        &mut self,
+        event: &NormalizedEvent,
+        event_count: f64,
+        lane: u64,
+        flow: u64,
+        category: u64,
+    ) {
         let style = particle_style(&event.category);
         let base = (((event.magnitude + 1.0).log2() - 7.0) * 1.5)
             .round()
             .clamp(0.0, MAX_PARTICLES_PER_EVENT as f64) as usize;
-        let count = match style {
-            ParticleStyle::Impact => base.max(10),
-            ParticleStyle::Migration => base.max(7),
-            ParticleStyle::Fracture => base.max(5),
-            ParticleStyle::Ember => base,
-        }
-        .min(MAX_PARTICLES_PER_EVENT);
+        let count = match event.category.as_str() {
+            // Switches are the continuous scheduler medium. They shape the
+            // field but do not also create a second, saturating decoration
+            // channel. Wakeups remain impulses; each migration pulse remains
+            // one recognizable consequence rather than seven equal-weight
+            // particles independent of the measured rate.
+            "sched.switch" => 0,
+            "sched.wakeup" => (event_count + 1.0).log2().ceil().clamp(1.0, 2.0) as usize,
+            "sched.migrate" => 1,
+            _ => match style {
+                ParticleStyle::Impact => base.max(10),
+                ParticleStyle::Migration => base.max(7),
+                ParticleStyle::Fracture => base.max(5),
+                ParticleStyle::Ember => base,
+            }
+            .min(MAX_PARTICLES_PER_EVENT),
+        };
         if count == 0 {
             return;
         }

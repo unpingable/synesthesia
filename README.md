@@ -150,6 +150,13 @@ Sampling accepts `--interval 50ms` through `--interval 5s` and an optional
 processes, and emits at most 8,192 semantic events per sample. The first sample
 is a quiet baseline rather than a fabricated process-start storm.
 
+The proc footer distinguishes semantic event rate from observation cadence.
+`cad TARGET/OBSERVEDms maxMAX missN` reports requested cadence, the latest
+and longest sample-start gaps, and whole sampling opportunities never observed.
+Those missed snapshots are not source or renderer drops. `unread/vanish`
+counts cumulative incomplete procfs reads; `refused/user` separates bounded
+source refusal from renderer-ingress refusal.
+
 The network hook uses one exact field order:
 
 ```sh
@@ -198,6 +205,14 @@ identities and CPU movement—not command lines, arguments, paths, environment,
 stacks, or payloads. Raw records are normalized and aggregated into 33 ms
 CPU/category windows before a fixed binary stream crosses into the renderer;
 JSON is not on the live tracepoint path.
+
+Scheduler weather uses a fixed, disclosed 8,000-events/s soft knee with the
+same absolute mapping for switch, wake, and migration rates; the footer says
+`scale knee8k fixed`. Switches form the background field, wakes retain an
+impulse/motion primitive, and migrations use directional task-movement arrows.
+This does not normalize rare migrations up to switch magnitude and makes no VM,
+guest-vCPU, workload, or affinity claim. `loss k/c/u` means kernel sensor
+emission failure, collector bucket refusal, and renderer-ingress refusal.
 
 Record the normalized result and replay it later without eBPF or privilege:
 

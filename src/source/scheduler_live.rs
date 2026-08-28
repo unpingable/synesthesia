@@ -77,6 +77,8 @@ impl LiveScheduler {
             .map(|item| KernelSchedulerEvent::decode(&item))
     }
 
+    /// Sum the cumulative per-CPU kernel sensor emission failures. The BPF
+    /// program increments this for ring reservation and field-read failures.
     pub fn kernel_ring_drops(&self) -> Result<u64, SchedulerSourceError> {
         let values = self
             .losses

@@ -35,6 +35,8 @@ struct bpf_map_def SEC("maps") EVENTS = {
     .max_entries = 1 << 20,
 };
 
+/* Cumulative per-CPU sensor records not emitted: ring reservation failure or
+ * tracepoint field-read failure followed by discard. */
 struct bpf_map_def SEC("maps") LOSSES = {
     .type = BPF_MAP_TYPE_PERCPU_ARRAY,
     .key_size = sizeof(u32),

@@ -10,6 +10,11 @@ use crate::{
 const ASCII_DENSITY: &[u8] = b" .:-=+*#%@";
 const ANSI_DENSITY: &[char] = &[' ', '·', '░', '▒', '▓', '█'];
 
+/// Fixed scheduler-rate compression: the same observed semantic-event rate
+/// always maps to the same intensity. The knee is global per event class, not
+/// per-class normalization, so rare migrations remain smaller than switches.
+const SCHEDULER_RATE_KNEE_PER_SECOND: f64 = 8_000.0;
+
 #[derive(Clone, Debug)]
 pub struct ViewOptions {
     pub mode: DisplayMode,
@@ -30,7 +35,10 @@ pub struct ViewOptions {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ProcSourceStatus {
-    pub interval_ms: u64,
+    pub target_interval_ms: u64,
+    pub observed_interval_ms: u64,
+    pub max_interval_ms: u64,
+    pub missed_intervals: u64,
     pub tracked: u64,
     pub unreadable: u64,
     pub vanished: u64,
@@ -125,20 +133,28 @@ fn proc_status(
 ) -> String {
     let state = if options.paused { " pause" } else { "" };
     let source = options.proc.unwrap_or_default();
-    let interval = options.proc.map_or_else(
+    let cadence = options.proc.map_or_else(
         || "replay".to_owned(),
-        |status| format!("{}ms", status.interval_ms),
+        |status| {
+            format!(
+                "cad {}/{}ms max{} miss{}",
+                status.target_interval_ms,
+                status.observed_interval_ms,
+                status.max_interval_ms,
+                status.missed_intervals
+            )
+        },
     );
     if width < 110 {
         format!(
-            " {} proc/s cpu {} io {} +/- {}/{} active {} {} miss {}/{} drop {}/{} {}/{}{}",
+            " {} evt/s cpu {} io {} +/- {}/{} tracked {} {} unread/vanish {}/{} refused/user {}/{} {}/{}{}",
             compact_magnitude(snapshot.metrics.events_per_second),
             compact_magnitude(proc.cpu_events_per_second),
             compact_magnitude(proc.io_events_per_second),
             compact_magnitude(proc.starts_per_second),
             compact_magnitude(proc.exits_per_second),
             source.tracked.max(proc.active_processes as u64),
-            interval,
+            cadence,
             source.unreadable,
             source.vanished,
             source.source_dropped,
@@ -149,14 +165,14 @@ fn proc_status(
         )
     } else {
         format!(
-            " {} proc/s  {} cpu  {} io  start/exit {}/{}  {} active  {}  unread/vanish {}/{}  drop source/user {}/{}  {:?}/{:?}{}",
+            " {} proc evt/s  {} cpu  {} io  start/exit {}/{}  {} tracked  {}  unread/vanish {}/{}  refused/user {}/{}  {:?}/{:?}{}",
             compact_magnitude(snapshot.metrics.events_per_second),
             compact_magnitude(proc.cpu_events_per_second),
             compact_magnitude(proc.io_events_per_second),
             compact_magnitude(proc.starts_per_second),
             compact_magnitude(proc.exits_per_second),
             source.tracked.max(proc.active_processes as u64),
-            interval,
+            cadence,
             source.unreadable,
             source.vanished,
             source.source_dropped,
@@ -306,7 +322,7 @@ fn scheduler_status(
     let state = if options.paused { " pause" } else { "" };
     if width < 100 {
         format!(
-            " {} sched/s sw {} wk {} mg {} cpu {} loss {}/{}/{} {}/{}{}",
+            " {} sched/s sw {} wk {} mg {} cpu {} loss {}/{}/{} scale k8k {}/{}{}",
             compact_magnitude(snapshot.metrics.events_per_second),
             compact_magnitude(scheduler.switches_per_second),
             compact_magnitude(scheduler.wakeups_per_second),
@@ -321,7 +337,7 @@ fn scheduler_status(
         )
     } else {
         format!(
-            " {} sched/s  {} switch  {} wake  {} migrate  {} cpu  loss k/c/u {}/{}/{}  {:?}/{:?}{}",
+            " {} sched/s  {} switch  {} wake  {} migrate  {} cpu  loss k/c/u {}/{}/{}  scale knee8k fixed  {:?}/{:?}{}",
             compact_magnitude(snapshot.metrics.events_per_second),
             compact_magnitude(scheduler.switches_per_second),
             compact_magnitude(scheduler.wakeups_per_second),
@@ -350,6 +366,65 @@ fn short_mode(mode: DisplayMode) -> &'static str {
     match mode {
         DisplayMode::Ansi => "ansi",
         DisplayMode::Ascii => "ascii",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SchedulerVisual {
+    Switch,
+    Wake,
+    Migrate,
+}
+
+fn scheduler_visual(category: u64) -> Option<SchedulerVisual> {
+    if category == stable_hash(b"sched.switch") {
+        Some(SchedulerVisual::Switch)
+    } else if category == stable_hash(b"sched.wakeup") {
+        Some(SchedulerVisual::Wake)
+    } else if category == stable_hash(b"sched.migrate") {
+        Some(SchedulerVisual::Migrate)
+    } else {
+        None
+    }
+}
+
+fn scheduler_weight(snapshot: &ModelSnapshot, visual: SchedulerVisual) -> f64 {
+    let Some(metrics) = &snapshot.metrics.scheduler else {
+        return 0.08;
+    };
+    let rate = match visual {
+        SchedulerVisual::Switch => metrics.switches_per_second,
+        SchedulerVisual::Wake => metrics.wakeups_per_second,
+        SchedulerVisual::Migrate => metrics.migrations_per_second,
+    }
+    .max(0.0);
+    let compressed = rate / (rate + SCHEDULER_RATE_KNEE_PER_SECOND);
+    compressed.sqrt().clamp(0.08, 0.98)
+}
+
+fn scheduler_cell(
+    intensity: f32,
+    activity: &Activity,
+    visual: SchedulerVisual,
+    mode: DisplayMode,
+) -> Cell {
+    if visual == SchedulerVisual::Switch {
+        return visual_cell(intensity, activity.category, activity.direction, mode);
+    }
+    let glyph = match (mode, visual, activity.direction) {
+        (DisplayMode::Ascii, SchedulerVisual::Wake, _) => '!',
+        (DisplayMode::Ansi, SchedulerVisual::Wake, _) => '◉',
+        (DisplayMode::Ascii, SchedulerVisual::Migrate, Direction::Inbound) => '<',
+        (DisplayMode::Ascii, SchedulerVisual::Migrate, _) => '>',
+        (DisplayMode::Ansi, SchedulerVisual::Migrate, Direction::Inbound) => '←',
+        (DisplayMode::Ansi, SchedulerVisual::Migrate, _) => '→',
+        (_, SchedulerVisual::Switch, _) => unreachable!(),
+    };
+    Cell {
+        glyph,
+        intensity: intensity.clamp(0.0, 1.0),
+        category: activity.category,
+        direction: activity.direction,
     }
 }
 
@@ -400,7 +475,12 @@ fn weather(
             );
             continue;
         }
-        let weight = ((activity.magnitude + 1.0).log2() / 12.0).clamp(0.12, 1.35);
+        let category = activity.category;
+        let scheduler = scheduler_visual(category);
+        let weight = scheduler.map_or_else(
+            || ((activity.magnitude + 1.0).log2() / 12.0).clamp(0.12, 1.35),
+            |visual| scheduler_weight(snapshot, visual),
+        );
         let intensity = (life * weight * f64::from(options.gain)).clamp(0.03, 1.0) as f32;
         let phase = age / snapshot.decay_seconds;
         let anchor = (activity.flow % 10_000) as f64 / 10_000.0;
@@ -424,18 +504,21 @@ fn weather(
             Direction::Neutral | Direction::Unknown => 0.35,
         };
         let trail = (3.0 + weight * 7.0) as i32;
-        let category = activity.category;
         for step in 0..trail {
             let fade = 1.0 - step as f32 / trail as f32;
             let trail_x = x - f64::from(step) * velocity;
             let trail_y = y + (f64::from(step) * 0.32 + anchor * 8.0).sin() * 0.7;
-            frame.put(
-                trail_x.round() as i32,
-                trail_y.round() as i32,
-                visual_cell(intensity * fade, category, activity.direction, options.mode),
-            );
+            let cell = if step == 0 {
+                scheduler.map_or_else(
+                    || visual_cell(intensity * fade, category, activity.direction, options.mode),
+                    |visual| scheduler_cell(intensity * fade, activity, visual, options.mode),
+                )
+            } else {
+                visual_cell(intensity * fade, category, activity.direction, options.mode)
+            };
+            frame.put(trail_x.round() as i32, trail_y.round() as i32, cell);
         }
-        if activity.magnitude > 1_200.0 {
+        if scheduler.is_none() && activity.magnitude > 1_200.0 {
             for radius in 1..=((weight * 3.0) as i32) {
                 let echo = intensity * (0.65 / radius as f32);
                 for dy in [-radius, radius] {
@@ -648,14 +731,18 @@ fn waterfall(
         let y = (category_band * 2 + flow_band) / 3;
         let x = (f64::from(frame.width.saturating_sub(1)) * (1.0 - age / history).clamp(0.0, 1.0))
             .round() as i32;
-        let weight = ((activity.magnitude + 1.0).log2() / 11.0).clamp(0.08, 1.0);
+        let scheduler = scheduler_visual(category);
+        let weight = scheduler.map_or_else(
+            || ((activity.magnitude + 1.0).log2() / 11.0).clamp(0.08, 1.0),
+            |visual| scheduler_weight(snapshot, visual),
+        );
         let intensity =
             (weight * f64::from(options.gain) * (1.0 - age / history)).clamp(0.03, 1.0) as f32;
-        frame.put(
-            x,
-            i32::from(y),
-            visual_cell(intensity, category, activity.direction, options.mode),
+        let cell = scheduler.map_or_else(
+            || visual_cell(intensity, category, activity.direction, options.mode),
+            |visual| scheduler_cell(intensity, activity, visual, options.mode),
         );
+        frame.put(x, i32::from(y), cell);
         if let Some(pathology) = tcp_visual(category) {
             match pathology {
                 TcpVisual::Retransmit => {
@@ -701,7 +788,7 @@ fn waterfall(
                 }
             }
         }
-        if activity.magnitude > 900.0 {
+        if scheduler.is_none() && activity.magnitude > 900.0 {
             frame.put(
                 x,
                 i32::from(y).saturating_sub(1),
@@ -1289,6 +1376,201 @@ mod tests {
         model.snapshot()
     }
 
+    fn scheduler_pulse(
+        category: &str,
+        cpu: u32,
+        timestamp: f64,
+        semantic_count: u32,
+        magnitude: f64,
+        direction: Direction,
+    ) -> NormalizedEvent {
+        NormalizedEvent {
+            v: crate::event::SCHEMA_VERSION,
+            timestamp: Some(timestamp),
+            category: category.to_owned(),
+            origin: Some(format!("cpu:{}", cpu)),
+            target: Some(format!("task:{}", cpu + 100)),
+            magnitude,
+            direction,
+            labels: std::collections::BTreeMap::from([
+                ("cpu".to_owned(), cpu.to_string()),
+                ("event_count".to_owned(), semantic_count.to_string()),
+                ("scheduler_kind".to_owned(), category.to_owned()),
+                (
+                    "synesthesia.event_count".to_owned(),
+                    semantic_count.to_string(),
+                ),
+                ("synesthesia.lane".to_owned(), format!("cpu:{}", cpu)),
+            ]),
+        }
+    }
+
+    fn stormglass_scheduler_snapshot(
+        switches_per_cpu_window: u32,
+        wakeups_per_cpu_window: u32,
+        migrations_per_cpu_window: u32,
+    ) -> ModelSnapshot {
+        let mut model = TemporalModel::default();
+        for window in 0..30 {
+            let timestamp = f64::from(window) * 0.033;
+            for cpu in 0..12 {
+                if switches_per_cpu_window > 0 {
+                    model.ingest(
+                        scheduler_pulse(
+                            "sched.switch",
+                            cpu,
+                            timestamp,
+                            switches_per_cpu_window,
+                            f64::from(switches_per_cpu_window) * 64.0,
+                            Direction::Neutral,
+                        ),
+                        timestamp,
+                    );
+                }
+                if wakeups_per_cpu_window > 0 {
+                    model.ingest(
+                        scheduler_pulse(
+                            "sched.wakeup",
+                            cpu,
+                            timestamp,
+                            wakeups_per_cpu_window,
+                            f64::from(wakeups_per_cpu_window) * 192.0,
+                            Direction::Inbound,
+                        ),
+                        timestamp,
+                    );
+                }
+                if migrations_per_cpu_window > 0 {
+                    model.ingest(
+                        scheduler_pulse(
+                            "sched.migrate",
+                            cpu,
+                            timestamp,
+                            migrations_per_cpu_window,
+                            f64::from(migrations_per_cpu_window) * 2_048.0,
+                            Direction::Outbound,
+                        ),
+                        timestamp,
+                    );
+                    model.ingest(
+                        scheduler_pulse(
+                            "sched.migrate",
+                            (cpu + 1) % 12,
+                            timestamp,
+                            0,
+                            f64::from(migrations_per_cpu_window) * 1_536.0,
+                            Direction::Inbound,
+                        ),
+                        timestamp,
+                    );
+                }
+            }
+        }
+        model.snapshot()
+    }
+
+    #[test]
+    fn stormglass_fixed_scheduler_scale_is_monotonic_across_low_medium_and_extreme_rates() {
+        let low = stormglass_scheduler_snapshot(1, 0, 0);
+        let medium = stormglass_scheduler_snapshot(8, 0, 0);
+        let extreme = stormglass_scheduler_snapshot(50, 0, 0);
+        let low_weight = scheduler_weight(&low, SchedulerVisual::Switch);
+        let medium_weight = scheduler_weight(&medium, SchedulerVisual::Switch);
+        let extreme_weight = scheduler_weight(&extreme, SchedulerVisual::Switch);
+
+        assert!(low_weight < medium_weight);
+        assert!(medium_weight < extreme_weight);
+        assert!(extreme_weight < 1.0);
+    }
+
+    #[test]
+    fn stormglass_asymmetric_14k_scheduler_distributions_remain_materially_distinct() {
+        // 30 windows/s * 12 CPUs: approximately 9k switches, 5k wakes,
+        // and 360 migrations per second, then the inverse switch/wake mix.
+        let switch_heavy = stormglass_scheduler_snapshot(25, 14, 1);
+        let wake_heavy = stormglass_scheduler_snapshot(14, 25, 1);
+        let render = |snapshot: &ModelSnapshot| {
+            compose(
+                snapshot,
+                100,
+                30,
+                &options(ViewKind::Weather, DisplayMode::Ascii),
+            )
+        };
+        let first = render(&switch_heavy);
+        let second = render(&wake_heavy);
+        let differing = first
+            .cells
+            .iter()
+            .zip(&second.cells)
+            .filter(|(left, right)| {
+                left.glyph != right.glyph
+                    || (left.intensity - right.intensity).abs() > 0.08
+                    || left.direction != right.direction
+            })
+            .count();
+
+        assert!(differing > 150, "only {differing} cells differed");
+        assert!(switch_heavy.particles.len() < crate::model::MAX_PARTICLES);
+        assert!(wake_heavy.particles.len() < crate::model::MAX_PARTICLES);
+    }
+
+    #[test]
+    fn stormglass_switch_wake_and_migration_adversarial_shapes_keep_their_hierarchy() {
+        let switch_heavy = stormglass_scheduler_snapshot(25, 1, 0);
+        let wake_heavy = stormglass_scheduler_snapshot(4, 25, 0);
+        let migration_burst = stormglass_scheduler_snapshot(0, 0, 8);
+
+        let switch_metrics = switch_heavy.metrics.scheduler.as_ref().unwrap();
+        assert!(switch_metrics.switches_per_second > switch_metrics.wakeups_per_second);
+        let wake_metrics = wake_heavy.metrics.scheduler.as_ref().unwrap();
+        assert!(wake_metrics.wakeups_per_second > wake_metrics.switches_per_second);
+        let migration_metrics = migration_burst.metrics.scheduler.as_ref().unwrap();
+        assert!(migration_metrics.migrations_per_second > 2_000.0);
+
+        let switch_frame = compose(
+            &switch_heavy,
+            100,
+            30,
+            &options(ViewKind::Weather, DisplayMode::Ascii),
+        );
+        let wake_frame = compose(
+            &wake_heavy,
+            100,
+            30,
+            &options(ViewKind::Weather, DisplayMode::Ascii),
+        );
+        let migration_frame = compose(
+            &migration_burst,
+            100,
+            30,
+            &options(ViewKind::Weather, DisplayMode::Ascii),
+        );
+        assert_ne!(switch_frame.plain_text(), wake_frame.plain_text());
+        assert!(wake_frame.plain_text().contains("!"));
+        assert!(
+            migration_frame.plain_text().contains("<")
+                || migration_frame.plain_text().contains(">")
+        );
+        assert!(migration_burst.particles.len() < crate::model::MAX_PARTICLES);
+    }
+
+    #[test]
+    fn stormglass_scheduler_semantics_and_nonzero_loss_boundaries_are_visible() {
+        let snapshot = stormglass_scheduler_snapshot(25, 14, 1);
+        let mut render_options = options(ViewKind::Weather, DisplayMode::Ascii);
+        render_options.kernel_dropped = 2;
+        render_options.collector_dropped = 3;
+        render_options.dropped = 5;
+        let rendered = compose(&snapshot, 180, 30, &render_options).plain_text();
+        let status = rendered.lines().last().unwrap();
+
+        assert!(rendered.contains("!"));
+        assert!(rendered.contains("<") || rendered.contains(">"));
+        assert!(status.contains("loss k/c/u 2/3/5"));
+        assert!(status.contains("scale knee8k fixed"));
+    }
+
     #[test]
     fn scheduler_fixture_snapshot_is_deterministic_and_has_clean_status() {
         let render = || {
@@ -1354,7 +1636,10 @@ mod tests {
     fn proc_fixture_snapshot_is_deterministic_with_compact_source_status() {
         let mut proc_options = options(ViewKind::Weather, DisplayMode::Ascii);
         proc_options.proc = Some(ProcSourceStatus {
-            interval_ms: 250,
+            target_interval_ms: 250,
+            observed_interval_ms: 263,
+            max_interval_ms: 904,
+            missed_intervals: 2,
             tracked: 4,
             unreadable: 2,
             vanished: 1,
@@ -1364,9 +1649,10 @@ mod tests {
         let first = render();
         assert_eq!(first, render());
         let status = first.lines().last().unwrap();
-        assert!(status.contains("proc/s"));
-        assert!(status.contains("250ms"));
-        assert!(status.contains("miss 2/1 drop 3"));
+        assert!(status.contains("evt/s"));
+        assert!(status.contains("cad 250/263ms max904 miss2"));
+        assert!(status.contains("unread/vanish 2/1"));
+        assert!(status.contains("refused/user 3/0"));
         assert!(!status.contains('@'));
     }
 

@@ -82,6 +82,9 @@ struct ProducerStats {
     ipc_dropped: AtomicU64,
     renderer_dropped: AtomicU64,
     proc_interval_ms: AtomicU64,
+    proc_observed_interval_ms: AtomicU64,
+    proc_max_interval_ms: AtomicU64,
+    proc_missed_intervals: AtomicU64,
     proc_tracked: AtomicU64,
     proc_unreadable: AtomicU64,
     proc_vanished: AtomicU64,
@@ -368,12 +371,16 @@ fn snapshot_proc(mut source: crate::source::procfs::LiveProcSource, args: ProcAr
     let mut recorder = args.record.as_deref().map(Recorder::create).transpose()?;
     let mut model = TemporalModel::default();
     let started = Instant::now();
+    let mut cadence = ProcCadence::new(args.interval);
+    cadence.observe(Duration::ZERO);
     for event in source.sample(0.0)? {
         model.ingest(event, 0.0);
     }
     for _ in 0..3 {
         thread::sleep(args.interval);
-        let now = started.elapsed().as_secs_f64();
+        let elapsed = started.elapsed();
+        cadence.observe(elapsed);
+        let now = elapsed.as_secs_f64();
         for event in source.sample(now)? {
             if let Some(recorder) = &mut recorder {
                 recorder.record(&event)?;
@@ -390,7 +397,7 @@ fn snapshot_proc(mut source: crate::source::procfs::LiveProcSource, args: ProcAr
         &args.visual,
         0,
         SnapshotLosses {
-            proc: Some(proc_source_status(args.interval, stats)),
+            proc: Some(proc_source_status(args.interval, stats, cadence.status())),
             ..SnapshotLosses::default()
         },
     )
@@ -511,7 +518,16 @@ fn run_interactive(
                 proc: {
                     let interval_ms = producer_stats.proc_interval_ms.load(Ordering::Relaxed);
                     (interval_ms > 0).then(|| ProcSourceStatus {
-                        interval_ms,
+                        target_interval_ms: interval_ms,
+                        observed_interval_ms: producer_stats
+                            .proc_observed_interval_ms
+                            .load(Ordering::Relaxed),
+                        max_interval_ms: producer_stats
+                            .proc_max_interval_ms
+                            .load(Ordering::Relaxed),
+                        missed_intervals: producer_stats
+                            .proc_missed_intervals
+                            .load(Ordering::Relaxed),
                         tracked: producer_stats.proc_tracked.load(Ordering::Relaxed),
                         unreadable: producer_stats.proc_unreadable.load(Ordering::Relaxed),
                         vanished: producer_stats.proc_vanished.load(Ordering::Relaxed),
@@ -729,8 +745,12 @@ fn spawn_producer(
                 .proc_interval_ms
                 .store(interval.as_millis() as u64, Ordering::Relaxed);
             let started = Instant::now();
+            let mut cadence = ProcCadence::new(interval);
+            let mut next_deadline = started + interval;
             while !worker_stop.load(Ordering::Acquire) {
-                match source.sample(started.elapsed().as_secs_f64()) {
+                let sample_started = Instant::now();
+                cadence.observe(sample_started.duration_since(started));
+                match source.sample(sample_started.duration_since(started).as_secs_f64()) {
                     Ok(events) => {
                         for incoming in events {
                             if let Some(recorder) = &mut recorder {
@@ -738,14 +758,17 @@ fn spawn_producer(
                             }
                             ingress.submit(incoming);
                         }
-                        update_proc_stats(&stats, interval, source.stats());
+                        update_proc_stats(&stats, interval, source.stats(), cadence.status());
                     }
                     Err(_) => {
                         stats.proc_failed.store(true, Ordering::Release);
                         break;
                     }
                 }
-                interruptible_sleep(interval, &worker_stop);
+                while next_deadline <= sample_started {
+                    next_deadline += interval;
+                }
+                interruptible_sleep_until(next_deadline, &worker_stop);
             }
             if let Some(recorder) = recorder {
                 let _ = recorder.finish();
@@ -847,9 +870,13 @@ fn spawn_producer(
 fn proc_source_status(
     interval: Duration,
     stats: crate::source::procfs::ProcStats,
+    cadence: ProcCadenceStatus,
 ) -> ProcSourceStatus {
     ProcSourceStatus {
-        interval_ms: interval.as_millis() as u64,
+        target_interval_ms: interval.as_millis() as u64,
+        observed_interval_ms: cadence.observed_interval_ms,
+        max_interval_ms: cadence.max_interval_ms,
+        missed_intervals: cadence.missed_intervals,
         tracked: stats.tracked_processes as u64,
         unreadable: stats.unreadable,
         vanished: stats.vanished,
@@ -865,8 +892,18 @@ fn update_proc_stats(
     destination: &ProducerStats,
     interval: Duration,
     source: crate::source::procfs::ProcStats,
+    cadence: ProcCadenceStatus,
 ) {
-    let status = proc_source_status(interval, source);
+    let status = proc_source_status(interval, source, cadence);
+    destination
+        .proc_observed_interval_ms
+        .store(status.observed_interval_ms, Ordering::Relaxed);
+    destination
+        .proc_max_interval_ms
+        .store(status.max_interval_ms, Ordering::Relaxed);
+    destination
+        .proc_missed_intervals
+        .store(status.missed_intervals, Ordering::Relaxed);
     destination
         .proc_tracked
         .store(status.tracked, Ordering::Relaxed);
@@ -882,8 +919,7 @@ fn update_proc_stats(
 }
 
 #[cfg(target_os = "linux")]
-fn interruptible_sleep(duration: Duration, stop: &AtomicBool) {
-    let deadline = Instant::now() + duration;
+fn interruptible_sleep_until(deadline: Instant, stop: &AtomicBool) {
     while !stop.load(Ordering::Acquire) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -891,6 +927,63 @@ fn interruptible_sleep(duration: Duration, stop: &AtomicBool) {
         }
         thread::sleep(remaining.min(Duration::from_millis(25)));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ProcCadenceStatus {
+    observed_interval_ms: u64,
+    max_interval_ms: u64,
+    missed_intervals: u64,
+}
+
+/// Accounts only snapshot opportunities. A delayed sample observes one later
+/// machine state; whole target intervals between it and the prior sample were
+/// never observed and are not source or renderer drops.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+struct ProcCadence {
+    target: Duration,
+    last_observed: Option<Duration>,
+    status: ProcCadenceStatus,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcCadence {
+    fn new(target: Duration) -> Self {
+        Self {
+            target,
+            last_observed: None,
+            status: ProcCadenceStatus::default(),
+        }
+    }
+
+    fn observe(&mut self, observed_at: Duration) {
+        if let Some(previous) = self.last_observed {
+            let gap = observed_at.saturating_sub(previous);
+            let gap_ms = duration_millis_rounded(gap);
+            self.status.observed_interval_ms = gap_ms;
+            self.status.max_interval_ms = self.status.max_interval_ms.max(gap_ms);
+            let target_nanos = self.target.as_nanos().max(1);
+            let covered_intervals = gap.as_nanos() / target_nanos;
+            let missed = covered_intervals
+                .saturating_sub(1)
+                .min(u128::from(u64::MAX)) as u64;
+            self.status.missed_intervals = self.status.missed_intervals.saturating_add(missed);
+        }
+        self.last_observed = Some(observed_at);
+    }
+
+    fn status(self) -> ProcCadenceStatus {
+        self.status
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn duration_millis_rounded(duration: Duration) -> u64 {
+    let millis = duration.as_millis();
+    let rounded = millis + u128::from(duration.subsec_nanos() % 1_000_000 >= 500_000);
+    rounded.min(u128::from(u64::MAX)) as u64
 }
 
 #[cfg(target_os = "linux")]
@@ -985,5 +1078,43 @@ mod tests {
                 .iter()
                 .any(|cell| cell.symbol() != " ")
         );
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn proc_cadence_distinguishes_late_observation_from_unsampled_intervals() {
+        let mut cadence = ProcCadence::new(Duration::from_millis(250));
+        cadence.observe(Duration::ZERO);
+        cadence.observe(Duration::from_millis(263));
+        cadence.observe(Duration::from_millis(1_163));
+
+        assert_eq!(
+            cadence.status(),
+            ProcCadenceStatus {
+                observed_interval_ms: 900,
+                max_interval_ms: 900,
+                missed_intervals: 2,
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn proc_cadence_jitter_does_not_invent_missed_snapshots_or_source_drops() {
+        let mut cadence = ProcCadence::new(Duration::from_millis(250));
+        for observed in [0, 263, 510, 775] {
+            cadence.observe(Duration::from_millis(observed));
+        }
+        let status = cadence.status();
+        assert_eq!(status.observed_interval_ms, 265);
+        assert_eq!(status.max_interval_ms, 265);
+        assert_eq!(status.missed_intervals, 0);
+
+        let source = proc_source_status(
+            Duration::from_millis(250),
+            crate::source::procfs::ProcStats::default(),
+            status,
+        );
+        assert_eq!(source.missed_intervals, 0);
+        assert_eq!(source.source_dropped, 0);
     }
 }

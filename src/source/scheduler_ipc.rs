@@ -51,6 +51,8 @@ pub struct NormalizedSchedulerPulse {
     pub target_pid: u32,
     pub event_count: u32,
     pub magnitude: f64,
+    /// Historical wire name: scheduler kernel sensor records not emitted due
+    /// to ring reservation or tracepoint field-read failure.
     pub kernel_ring_drops: u64,
     pub collector_drops: u64,
 }
@@ -427,6 +429,29 @@ mod tests {
                 .iter()
                 .all(|pulse| pulse.collector_drops > 0)
         );
+    }
+
+    #[test]
+    fn stormglass_kernel_and_collector_loss_accounting_stays_cumulative_and_unambiguous() {
+        let mut aggregator = SchedulerAggregator::new();
+        for cpu in 0..10_000 {
+            aggregator.ingest(kernel(SchedulerEventKind::Switch, cpu));
+        }
+        let first = aggregator.flush(2_000_000, 7);
+        let collector_loss = first[0].collector_drops;
+        assert!(collector_loss > 0);
+        assert!(first.iter().all(|pulse| pulse.kernel_ring_drops == 7));
+        assert!(
+            first
+                .iter()
+                .all(|pulse| pulse.collector_drops == collector_loss)
+        );
+
+        let heartbeat = aggregator.flush(3_000_000, 9);
+        assert_eq!(heartbeat.len(), 1);
+        assert_eq!(heartbeat[0].kind, PulseKind::Heartbeat);
+        assert_eq!(heartbeat[0].kernel_ring_drops, 9);
+        assert_eq!(heartbeat[0].collector_drops, collector_loss);
     }
 
     #[test]

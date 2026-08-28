@@ -130,6 +130,16 @@ processes remain preferred and new identities are refused into one bounded
 background observation. Disappearing and permission-denied procfs entries are
 counted separately and do not abort a sample.
 
+The sampler targets monotonic deadlines rather than sleeping one interval after
+each scan. Status reports target cadence, latest and session-maximum observed
+sample-start gaps, and whole intervening target opportunities that were never
+sampled. Those missed opportunities are not source or renderer drops: one late
+snapshot observes one later state, and deltas cover that actual gap without
+inventing intermediate states. Proc scans remain sequential rather than atomic.
+The footer separately names normalized semantic event rates, tracked identities,
+cumulative unreadable records, vanished PID reads, bounded source refusals, and
+renderer-ingress refusals.
+
 The reader never opens `cmdline`, `environ`, `cwd`, `exe`, `fd`, cgroup,
 credential, or memory interfaces. Normalized recordings include bounded
 `comm`, PID, and start-time identity by default. Session-local anonymization
@@ -202,6 +212,26 @@ live hot path performs no JSON serialization. At most 4,096 raw records are
 drained per poll and at most 2,048 aggregate buckets exist per window.
 Kernel-ring loss, collector aggregation loss, and renderer-channel loss remain
 separate counters.
+
+Scheduler weather uses one fixed monotonic projection for all three semantic
+rates: `sqrt(rate / (rate + 8000/s))`, bounded away from invisible/full-scale
+endpoints before ordinary age decay and explicit user gain. The footer discloses
+`scale knee8k fixed`; there is no moving maximum, percentile reference, or
+per-class normalization. Switches remain the continuous neutral medium and do
+not also create particles. Wakeups use an impulse/motion primitive with at most
+two particles per aggregate pulse. Migration departure/arrival pulses use
+directional arrows and one particle each. This makes rare migration recognizable
+without making its rate equal to switch activity.
+
+The scheduler `loss k/c/u` footer is cumulative for the session. `k` counts
+kernel sensor records not emitted by either ring reservation failure or
+tracepoint field-read failure followed by discard. `c` counts new CPU/kind
+buckets refused at the 2,048-key 33 ms collector bound. `u` counts normalized
+events refused by the launcher's nonblocking renderer ingress. The helper pipe
+is blocking; output/protocol failure stops the source rather than becoming a
+silent IPC drop. Historical `kernel_ring_loss` metadata spelling remains for
+format compatibility, but the scheduler counter's meaning is the broader
+kernel sensor emission failure above.
 
 The renderer materializes those already-normalized pulses as the existing
 `NormalizedEvent` type. NDJSON v1 remains the durable interoperability,

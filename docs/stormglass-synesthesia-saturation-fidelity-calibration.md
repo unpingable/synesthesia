@@ -321,3 +321,230 @@ with zero measured source/collector/user loss, the unchanged helper-owned
 capture-code boundary, fixed binary aggregation, preserved event-type identity, and bounded
 memory. Stormglass repairs only the evidence-backed honesty and dynamic-range
 surfaces.
+
+## Post-repair crow live qualification — 2026-08-28
+
+- Codename: Stormglass
+- Canonical slug: `synesthesia-saturation-fidelity-calibration`
+- Track: `synesthesia-observation-fidelity`
+- Campaign result classification: **A. FIDELITY-REPAIR-JUSTIFIED**
+- Live qualification state: **POST-REPAIR-CROW-LIVE-QUALIFIED**
+
+This section is the bounded live receipt for the campaign. It is distinct from
+the deterministic campaign qualification above and does not replace the campaign
+result classification.
+
+### Repository, host, and build custody
+
+Custody was checked before the live work:
+
+```text
+repository  /data/git/synesthesia
+branch      stormglass/synesthesia-saturation-fidelity-calibration
+HEAD        bc8064092e63ad2843c84550cade64f60a8a68aa
+remote      git@github-unpingable:unpingable/synesthesia.git
+host        crow
+kernel      6.5.0-44-generic
+CPUs        12 logical CPUs
+version     synesthesia 0.3.0
+```
+
+`git merge-base --is-ancestor
+bc8064092e63ad2843c84550cade64f60a8a68aa HEAD` succeeded. The worktree was
+clean before qualification. The release binaries were built from that exact
+HEAD with:
+
+```sh
+cargo build --release --features ebpf --bins
+```
+
+The executable hashes were:
+
+```text
+f9fc45a60cc0e613adb2c81b3bd1516ea9deab70a443a0e90e496c4b9cf4d781  synesthesia
+cc2c24dc4247ad7363c56b530c4a3a99e21715dc0bcf3242125a29cd56909fb3  synesthesia-scheduler-collector
+```
+
+`synesthesia doctor --format json --verbose --check-ebpf` reported the embedded
+Git commit as `bc8064092e63ad2843c84550cade64f60a8a68aa`, x86_64 eBPF support,
+readable BTF, ring-buffer support, and the expected sibling collector. It also
+correctly reported that crow's unprivileged-BPF policy requires externally
+supplied privilege. An unprivileged scheduler invocation failed explicitly with
+`insufficient eBPF permissions`; no capability, sysctl, kernel-policy, pinning,
+daemon, or deployment change was made.
+
+### Proc temporal-honesty observation
+
+The initial crow context was 12 CPUs and load averages
+`14.30, 15.00, 16.03`. A plain 180x30 ASCII snapshot used:
+
+```sh
+./target/release/synesthesia proc \
+  --snapshot --width 180 --height 30 --mode ascii
+```
+
+It reported:
+
+```text
+54 proc evt/s  27 cpu  2 io  start/exit 0/0  392 tracked
+cad 250/259ms max259 miss0
+unread/vanish 1288/0  refused/user 0/0
+```
+
+A 12-second interactive 180x30 run remained responsive and reached
+`cad 250/250ms max250 miss0`. When the natural one-minute load later subsided,
+a bounded reversible qualification started twelve coreutils `yes` workers,
+captured one default-cadence snapshot, and killed and waited for the exact worker
+PIDs via a shell trap. No stress package was installed. That snapshot reported:
+
+```text
+137 proc evt/s  100 cpu  8 io  start/exit 0/0  400 tracked
+cad 250/260ms max260 miss0
+unread/vanish 1260/0  refused/user 0/0
+```
+
+The configured 250 ms target and 259–260 ms observed gap were separately
+visible. `miss0` was not manufactured: crow scheduled every target opportunity
+observed in these runs. It remained separate from `refused/user 0/0`, so the
+live footer did not misdescribe unsampled snapshot opportunities as buffered
+event loss. The cumulative `unread` values were high but semantically consistent
+with incomplete per-process procfs observations; they were not presented as
+instantaneous backlog. Proc mode remained unprivileged.
+
+### Privileged scheduler witness and recording custody
+
+The operator supplied privilege externally and reported this invocation:
+
+```sh
+sudo ./target/release/synesthesia ebpf scheduler --record schedular.ndjson
+```
+
+The resulting workspace file was named `scheduler.ndjson`; the reported command
+spelling and observed filename are both retained here rather than silently
+equated. The root-owned file was modified at
+`2026-08-28 19:59:01.202432317 -0400` and had this bounded custody summary:
+
+```text
+size       3,260,455 bytes
+records    10,490 normalized events
+SHA-256    d007f30e7582463f17b2862228f352e8e7c10a9df370b4f126959d177c6197dc
+first ts   25029.893933552 monotonic seconds
+last ts    25042.972220835 monotonic seconds
+duration   13.078287283 seconds
+CPU lanes  12
+```
+
+Every line passed `jq -e .`. The recording was not committed because it is a
+multi-megabyte live stream containing bounded task identities. This section is
+the repository-appropriate derived receipt.
+
+Semantic multiplicity from `synesthesia.event_count`, rather than NDJSON line
+count, yielded:
+
+| Class | Semantic events | Mean over observed duration |
+| --- | ---: | ---: |
+| switch | 144,778 | 11,070.1/s |
+| wake | 73,609 | 5,628.3/s |
+| migrate | 4,145 | 316.9/s |
+| total | 222,532 | 17,015.4/s |
+
+Of the twelve complete aligned one-second buckets, eleven carried between
+10,454 and 19,620 scheduler events. One migration-heavy burst carried 71,569
+events. Thus the live source exercised both the requested 10k–20k/s regime and
+a bounded substantially higher burst. The recording completed as well-formed,
+replayable normalized output; it contains no evidence of a loud helper, pipe,
+or protocol failure.
+
+### Live loss-accounting evidence boundary
+
+An ordinary `--record` file contains normalized events only. `Recorder` writes
+each event after helper-pulse normalization and before renderer-ingress
+submission; it does not serialize the pulse's cumulative kernel or collector
+loss fields, and it does not serialize renderer-ingress refusal. Therefore the
+exact live `k/c/u` values from this run are **not recorded**. A replay footer's
+`loss k/c/u 0/0/0` is replay-default status and is not attributed to the live
+capture.
+
+The authoritative meanings remain:
+
+- `k`: kernel sensor emission failure;
+- `c`: new collector aggregation bucket refused at the bounded ceiling;
+- `u`: normalized event refused by renderer ingress.
+
+The live recording neither contradicts these meanings nor independently proves
+that any counter was zero. The blocking pipe still has no ordinary drop counter;
+failure is terminal. Nonzero and cumulative behavior remains covered by the
+deterministic tests listed above. This is a receipt limitation, not an ambiguous
+replacement value.
+
+### Renderer dynamic-range observation
+
+The operator's live terminal observation was:
+
+- switch activity remained the background field;
+- wake impulses remained distinguishable;
+- migration arrows remained distinguishable;
+- the particle overlay did not collapse into the pre-Stormglass
+  switch-dominated saturation state.
+
+The exact live recording was then replayed twice with:
+
+```sh
+./target/release/synesthesia replay scheduler.ndjson \
+  --snapshot --width 180 --height 30 --mode ascii
+```
+
+Both 5,030-byte, 30-line snapshots had SHA-256
+`e0fd28a913454dacce7765ddf98345f81f62b7e8292b1e50af47e1ddde378ead`,
+contained only printable ASCII and newlines, and exposed 838 wake `!` glyphs,
+59 left arrows, and 99 right arrows in the field. The replay footer reported:
+
+```text
+10.4k sched/s  6.9k switch  3.5k wake  43 migrate  12 cpu
+loss k/c/u 0/0/0  scale knee8k fixed  weather/ascii
+```
+
+Only the rates, CPU-lane count, visual structure, and scale disclosure are used
+as replay evidence; as stated above, its zero loss fields are not live evidence.
+The committed renderer uses the disclosed fixed monotonic mapping
+`sqrt(rate / (rate + 8000/s))` with one absolute reference for switch, wake,
+and migration. The live operator observation plus exact deterministic replay
+supports the bounded conclusion that high switch rate did not erase wake and
+migration structure or force all three classes to equal visual importance.
+Finite terminal-cell merging still prevents a claim that every event remained
+individually distinguishable.
+
+### Live resource-cost receipt
+
+No concurrent process-resource snapshot was supplied with the privileged run,
+and ordinary NDJSON does not encode CPU usage, RSS, helper process count, or
+terminal dimensions. Those values are unmeasured for this interval. No live
+before/after performance improvement is claimed. The demonstrated fact is only
+that the documented two-process scheduler architecture produced 222,532
+normalized semantic events over 13.078 seconds while the terminal remained
+usefully differentiated according to the operator witness.
+
+### Determination and remaining live limits
+
+**PASS — POST-REPAIR-CROW-LIVE-QUALIFIED.** Under this one documented crow
+condition, the post-Stormglass build exposed honest proc cadence, sustained a
+live scheduler stream averaging about 17k events/s, and retained useful
+switch/wake/migration visual structure. The fixed scale was visible on exact
+replay and no privilege boundary was expanded. No live evidence contradicts
+**A. FIDELITY-REPAIR-JUSTIFIED**.
+
+This determination combines three explicitly separate evidence classes:
+
+1. deterministic campaign tests documented earlier;
+2. the crow live proc observations, operator scheduler observation, and supplied
+   scheduler recording documented here;
+3. exact deterministic replay of that live recording.
+
+It does not claim observed live-zero `k/c/u`, measured live CPU/RSS, a recorded
+eBPF terminal size, complete event-by-event visual recoverability, or general
+benchmark validity. The existing limitations also remain: finite terminal-cell
+merging; possible explicit-gain saturation; session-wide rather than rolling
+proc `max`; sequential/non-atomic proc scans; combined kernel loss sub-causes
+within `k`; lack of credential separation when launcher and helper receive the
+same externally supplied sudo credentials; and one crow run not constituting a
+general performance benchmark.

@@ -26,6 +26,7 @@ pub struct ViewOptions {
     pub proc: Option<ProcSourceStatus>,
     pub particles: bool,
     pub help: bool,
+    pub audio: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -112,6 +113,9 @@ pub fn compose(
             flight.losses.writer,
             status
         );
+    }
+    if let Some(audio) = options.audio {
+        status = format!(" {audio} |{status}");
     }
     frame.write_status(&status);
     frame
@@ -1192,6 +1196,7 @@ mod tests {
             proc: None,
             particles: true,
             help: false,
+            audio: None,
         }
     }
 

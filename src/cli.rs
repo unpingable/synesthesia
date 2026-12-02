@@ -134,6 +134,8 @@ pub struct ProcArgs {
     #[arg(long)]
     pub record: Option<PathBuf>,
     #[command(flatten)]
+    pub audio: AudioArgs,
+    #[command(flatten)]
     pub visual: VisualArgs,
 }
 
@@ -263,7 +265,24 @@ pub struct ReplayArgs {
     #[arg(long, default_value_t = 1.0, value_parser = positive_f64)]
     pub speed: f64,
     #[command(flatten)]
+    pub audio: AudioArgs,
+    #[command(flatten)]
     pub visual: VisualArgs,
+}
+
+#[derive(Debug, Default, Args)]
+pub struct AudioArgs {
+    /// Enable procedural storage audio (Linux with scsi-audio). Press m to mute.
+    #[arg(long, value_enum)]
+    pub audio: Option<AudioPreset>,
+    /// Playback volume from 0 to 100 percent.
+    #[arg(long, requires = "audio", default_value_t = 18, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub audio_volume: u8,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum AudioPreset {
+    Scsi,
 }
 
 fn positive_f64(value: &str) -> Result<f64, String> {

@@ -19,6 +19,8 @@ jobs:
         run: |
           rustup toolchain install 1.85 --profile minimal --component rustfmt,clippy
           rustup default 1.85
+      - name: Install ALSA development headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy

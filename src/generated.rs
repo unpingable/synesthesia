@@ -21,7 +21,7 @@ pub fn completions(shell: CompletionShell, writer: &mut dyn Write) {
 
 pub fn manpage(writer: &mut dyn Write) -> io::Result<()> {
     let command = Cli::command();
-    let man = Man::new(command)
+    let man = Man::new(command.clone())
         .title("SYNESTHESIA")
         .section("1")
         .source(format!("synesthesia {}", env!("CARGO_PKG_VERSION")))
@@ -37,6 +37,23 @@ pub fn manpage(writer: &mut dyn Write) -> io::Result<()> {
          explicitly by the user. Synesthesia never invokes sudo, installs capabilities, \
          or creates setuid files. Attachment does not prove that an event will occur.",
     )]);
+    policy.control("SH", ["PROCESS AND REPLAY AUDIO"]);
+    policy.text([roman(
+        "Linux builds with the scsi-audio feature can sonify accounted process storage \
+         byte deltas in interactive proc and replay sessions. Press m to mute or unmute. \
+         Output uses the default ALSA device. Snapshots and redirected output stay silent.",
+    )]);
+    let proc = command.find_subcommand("proc").expect("proc subcommand");
+    for arg in proc
+        .get_arguments()
+        .filter(|arg| arg.get_id().as_str().starts_with("audio"))
+    {
+        if let (Some(flag), Some(help)) = (arg.get_long(), arg.get_help()) {
+            policy.control("TP", ["4"]);
+            policy.text([bold(format!("--{flag}"))]);
+            policy.text([roman(help.to_string())]);
+        }
+    }
     policy.control("SH", ["ENVIRONMENT"]);
     policy.text([bold("TERM"), roman(", "), bold("COLORTERM")]);
     policy.text([roman(
@@ -50,6 +67,7 @@ pub fn manpage(writer: &mut dyn Write) -> io::Result<()> {
     for example in [
         "synesthesia demo",
         "synesthesia proc",
+        "synesthesia proc --audio scsi",
         "synesthesia doctor --format json",
         "synesthesia replay incident.ndjson --speed 0.2",
         "sudo synesthesia ebpf scheduler",
@@ -133,6 +151,8 @@ mod tests {
         for command in ["doctor", "proc", "ebpf", "replay", "demo"] {
             assert!(output.contains(command), "man page omitted {command}");
         }
+        assert!(output.contains("PROCESS AND REPLAY AUDIO"));
+        assert!(output.contains(r"\-\-audio\-volume"));
         assert!(output.contains("never invokes sudo"));
         assert!(output.contains("Apache License 2.0"));
         assert!(!output.contains('\u{1b}'));

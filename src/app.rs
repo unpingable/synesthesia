@@ -13,8 +13,8 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
 use crate::{
     cli::{
-        DemoArgs, DisplayMode, InputFormat, ParticleMode, ProcArgs, ReplayArgs, SchedulerArgs,
-        StdinArgs, TcpArgs, Theme, ViewKind, VisualArgs,
+        AudioArgs, DemoArgs, DisplayMode, InputFormat, ParticleMode, ProcArgs, ReplayArgs,
+        SchedulerArgs, StdinArgs, TcpArgs, Theme, ViewKind, VisualArgs,
     },
     flight_runtime::FlightRuntime,
     ingestion::{Ingress, event_buffer},
@@ -118,7 +118,7 @@ pub fn run_replay(args: ReplayArgs) -> Result<()> {
     }
     let visual = args.visual.clone();
     let replay = ReplaySource::open(&args.path, args.speed)?;
-    run_interactive(Producer::Replay { replay }, visual, None)
+    run_interactive_with_audio(Producer::Replay { replay }, visual, None, args.audio)
 }
 
 pub fn run_proc(args: ProcArgs) -> Result<()> {
@@ -140,7 +140,7 @@ pub fn run_proc(args: ProcArgs) -> Result<()> {
         }
         let visual = args.visual.clone();
         let recorder = args.record.as_deref().map(Recorder::create).transpose()?;
-        run_interactive(
+        run_interactive_with_audio(
             Producer::Proc {
                 source,
                 interval: args.interval,
@@ -148,6 +148,7 @@ pub fn run_proc(args: ProcArgs) -> Result<()> {
             },
             visual,
             None,
+            args.audio,
         )
     }
 }
@@ -425,6 +426,7 @@ fn print_snapshot(
         proc: losses.proc,
         particles: visual.particles == ParticleMode::On,
         help: false,
+        audio: None,
     };
     let frame = compose(&model.snapshot(), visual.width, visual.height, &options);
     println!("{}", frame.plain_text());
@@ -436,10 +438,31 @@ fn run_interactive(
     visual: VisualArgs,
     flight: Option<FlightRuntime>,
 ) -> Result<()> {
+    run_interactive_with_audio(producer, visual, flight, AudioArgs::default())
+}
+
+fn run_interactive_with_audio(
+    producer: Producer,
+    visual: VisualArgs,
+    flight: Option<FlightRuntime>,
+    audio: AudioArgs,
+) -> Result<()> {
     let termination = TerminationFlag::register()?;
     let (ingress, buffer) = event_buffer(CHANNEL_CAPACITY);
     let producer_stats = Arc::new(ProducerStats::default());
-    let _producer_guard = spawn_producer(producer, ingress, Arc::clone(&producer_stats));
+    #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
+    let audio = audio.audio.map(|preset| match preset {
+        crate::cli::AudioPreset::Scsi => crate::scsi::Audio::start(audio.audio_volume),
+    });
+    #[cfg(not(all(target_os = "linux", feature = "scsi-audio")))]
+    let audio_requested = audio.audio.is_some();
+    let _producer_guard = spawn_producer(
+        producer,
+        ingress,
+        Arc::clone(&producer_stats),
+        #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
+        audio.as_ref().map(crate::scsi::Audio::input),
+    );
 
     let mut session = TerminalSession::enter()?;
     let depth = terminal_color_depth();
@@ -518,6 +541,11 @@ fn run_interactive(
                         source_dropped: producer_stats.proc_source_dropped.load(Ordering::Relaxed),
                     })
                 },
+                #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
+                audio: audio.as_ref().map(crate::scsi::Audio::status),
+                #[cfg(not(all(target_os = "linux", feature = "scsi-audio")))]
+                audio: audio_requested
+                    .then_some("SCSI unavailable (build with scsi-audio on Linux)"),
                 particles: state.particles,
                 help: state.help,
             };
@@ -538,6 +566,13 @@ fn run_interactive(
             if event::poll(remaining)? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
+                        if key.code == KeyCode::Char('m') {
+                            if let Some(audio) = &audio {
+                                audio.toggle_mute();
+                            }
+                            continue;
+                        }
                         if key.code == KeyCode::Char('t') {
                             if let Some(flight) = &flight {
                                 if flight.status().state
@@ -657,6 +692,7 @@ fn spawn_producer(
     producer: Producer,
     ingress: Ingress,
     stats: Arc<ProducerStats>,
+    #[cfg(all(target_os = "linux", feature = "scsi-audio"))] audio: Option<crate::scsi::Input>,
 ) -> ProducerGuard {
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "linux")]
@@ -711,12 +747,30 @@ fn spawn_producer(
             }
         }
         Producer::Replay { mut replay } => {
+            #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
+            let mut activity = None;
             while let Ok(Some((delay, incoming))) = replay.next_timed() {
+                #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
+                if !delay.is_zero() {
+                    if let (Some(audio), Some(batch)) = (&audio, activity.take()) {
+                        audio.submit(batch);
+                    }
+                }
                 thread::sleep(delay);
+                #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
+                if let Some(audio) = &audio {
+                    activity
+                        .get_or_insert_with(|| audio.batch())
+                        .observe(&incoming);
+                }
                 ingress.submit(incoming);
                 stats
                     .malformed
                     .store(replay.stats().malformed, Ordering::Relaxed);
+            }
+            #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
+            if let (Some(audio), Some(batch)) = (&audio, activity) {
+                audio.submit(batch);
             }
         }
         #[cfg(target_os = "linux")]
@@ -732,11 +786,21 @@ fn spawn_producer(
             while !worker_stop.load(Ordering::Acquire) {
                 match source.sample(started.elapsed().as_secs_f64()) {
                     Ok(events) => {
+                        #[cfg(feature = "scsi-audio")]
+                        let mut activity = audio.as_ref().map(crate::scsi::Input::batch);
                         for incoming in events {
+                            #[cfg(feature = "scsi-audio")]
+                            if let Some(batch) = &mut activity {
+                                batch.observe(&incoming);
+                            }
                             if let Some(recorder) = &mut recorder {
                                 let _ = recorder.record(&incoming);
                             }
                             ingress.submit(incoming);
+                        }
+                        #[cfg(feature = "scsi-audio")]
+                        if let (Some(audio), Some(batch)) = (&audio, activity) {
+                            audio.submit(batch);
                         }
                         update_proc_stats(&stats, interval, source.stats());
                     }
@@ -960,6 +1024,7 @@ mod tests {
             proc: None,
             particles: true,
             help: false,
+            audio: None,
         };
         let composed = compose(&model.snapshot(), 60, 18, &options);
         let backend = TestBackend::new(60, 18);

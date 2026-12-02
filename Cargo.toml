@@ -41,10 +41,12 @@ signal-hook = "0.3"
 thiserror = "2.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+alsa = { version = "0.9", optional = true }
 aya = { version = "=0.13.1", optional = true, default-features = false }
 
 [features]
 default = []
+scsi-audio = ["dep:alsa"]
 ebpf = ["dep:aya"]
 ebpf-live = ["ebpf"]
 

@@ -171,6 +171,41 @@ producer owns those.
 
 Wireshark is analysis. This is the hallucination layer.
 
+## SCSI drive sonification
+
+On Linux, build with `scsi-audio` to hear process storage activity through the
+default ALSA playback device. Building that feature requires `pkg-config` and
+ALSA development headers (`libasound2-dev` on Debian or Ubuntu). The resulting
+binary uses `libasound.so.2` at runtime. The default build has no audio
+dependency.
+
+```sh
+cargo build --release --locked --features scsi-audio
+./target/release/synesthesia proc --audio scsi --audio-volume 18
+./target/release/synesthesia proc --audio scsi --pid 1234 --record proc-session.ndjson
+./target/release/synesthesia replay proc-session.ndjson --audio scsi
+```
+
+Replace `1234` with the process ID you want to hear. Press **m** to mute or
+unmute, or omit `--audio` for a silent session. Volume defaults to 18 percent
+and accepts 0–100. Space pauses the visualization. Audio stays silent in
+snapshot or redirected-output mode. If the default playback device cannot open
+or stops responding, the terminal status shows **SCSI unavailable** and
+visualization and recording continue.
+
+The higher read clacks and lower write knocks are short, damped resonances
+generated from the same byte deltas the process view records. Bigger deltas
+produce denser, stronger bursts up to a fixed limit. The first sample
+establishes a baseline. Idle, unreadable counters, resets, and vanished
+processes produce no new strikes. The process status still reports sampling
+loss. Old audio expires, and muting clears pending strikes.
+
+Linux accounts these bytes to processes. The sound cannot identify a physical
+device, measure seek locality or queue depth, or reliably distinguish sequential
+from random access. Use `--pid` to isolate a process. Older NDJSON recordings
+with `proc.io.read` or `proc.io.write` events can use the same sound, with
+replay speed controlling event timing.
+
 ## Experimental Linux scheduler source
 
 Build both the renderer and its Linux-only collector helper:

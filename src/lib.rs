@@ -11,6 +11,8 @@ pub mod ingestion;
 pub mod model;
 pub mod recording;
 pub mod render;
+#[cfg(all(target_os = "linux", feature = "scsi-audio"))]
+mod scsi;
 pub mod source;
 pub mod terminal;
 pub mod trigger;

@@ -3,7 +3,7 @@
 **Data in. Terminal weather out.**
 
 Synesthesia turns live machine activity into a terminal-native visual
-instrument.
+instrument with optional ambient sound.
 
 ![A real Synesthesia demo recording](docs/demo.gif)
 
@@ -48,6 +48,10 @@ git clone https://github.com/unpingable/synesthesia.git
 cd synesthesia
 cargo run --release -- demo
 ```
+
+For audio, use the source build in
+[Ambient and SCSI sonification](#ambient-and-scsi-sonification). The v0.3.0
+archive predates the audio features.
 
 Synesthesia is not published to crates.io.
 

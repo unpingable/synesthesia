@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Add opt-in SCSI and ambient sonification for Linux process monitoring and
+  NDJSON replay. Ambient combines independently selectable disk, CPU, and
+  network layers. The audio-enabled build uses the optional `scsi-audio` feature.
+- Add `--audio-only` for foreground operation without a terminal, including
+  from a systemd user service. Use `--audio-volume` to set the initial level
+  and press `m` to mute in terminal sessions.
+
 ## 0.3.0 - 2026-07-31
 
 - Add continuous host CPU and memory ratio gauges and directional

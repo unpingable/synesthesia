@@ -106,7 +106,7 @@ pub fn replay_delay(previous: Option<f64>, current: Option<f64>, speed: f64) -> 
         (Some(previous), Some(current)) if current >= previous => {
             Duration::from_secs_f64(((current - previous) / speed).min(60.0))
         }
-        _ => UNTIMED_FALLBACK.div_f64(speed),
+        _ => Duration::from_secs_f64((UNTIMED_FALLBACK.as_secs_f64() / speed).min(60.0)),
     }
 }
 
@@ -159,6 +159,7 @@ mod tests {
             Duration::from_secs(1)
         );
         assert_eq!(replay_delay(None, None, 2.0), Duration::from_millis(25));
+        assert_eq!(replay_delay(None, None, 1e-300), Duration::from_secs(60));
     }
 
     #[test]

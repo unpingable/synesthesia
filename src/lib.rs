@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+#[cfg(all(target_os = "linux", feature = "scsi-audio"))]
+mod audio;
 pub mod cli;
 pub mod doctor;
 pub mod event;
@@ -11,8 +13,6 @@ pub mod ingestion;
 pub mod model;
 pub mod recording;
 pub mod render;
-#[cfg(all(target_os = "linux", feature = "scsi-audio"))]
-mod scsi;
 pub mod source;
 pub mod terminal;
 pub mod trigger;

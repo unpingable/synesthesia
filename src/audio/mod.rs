@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     thread::{self, JoinHandle},
@@ -13,7 +13,13 @@ use alsa::{
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 
-use crate::event::NormalizedEvent;
+use crate::{
+    cli::{AudioArgs, AudioLayer, AudioPreset},
+    event::NormalizedEvent,
+};
+
+mod ambient;
+use ambient::{Ambient, REPLAY_CPU_HOLD};
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 480;
@@ -71,12 +77,75 @@ mod tests {
         assert!(burst.iter().all(|x| x.unsigned_abs() < 8192));
     }
 
+    fn mix(layers: Vec<AudioLayer>, volume: u8, input: Activity) -> Vec<i16> {
+        let args = AudioArgs {
+            audio_volume: volume,
+            audio_layers: layers,
+            ..AudioArgs::default()
+        };
+        let mut mixer = Mixer::new(MixConfig::new(&args, AudioPreset::Ambient, None));
+        let now = Instant::now();
+        mixer.observe(input, Some(now));
+        let mut samples = Vec::new();
+        for block in 0..230 {
+            mixer.ambient.start_block(now + TICK * block);
+            samples.extend((0..BLOCK).map(|_| mixer.sample()));
+        }
+        samples
+    }
+
+    #[test]
+    fn ambient_layers_are_selectable_and_do_not_fabricate_absent_inputs() {
+        let examples = [
+            (AudioLayer::Disk, activity("proc.io.write", 65_536.0)),
+            (AudioLayer::Cpu, activity("host.cpu", 0.8)),
+            (AudioLayer::Network, activity("host.net.tx", 65_536.0)),
+        ];
+        for (expected, activity) in examples {
+            for layer in [AudioLayer::Disk, AudioLayer::Cpu, AudioLayer::Network] {
+                let pcm = mix(vec![layer], 100, activity);
+                assert_eq!(pcm.iter().any(|&sample| sample != 0), layer == expected);
+                assert!(pcm[RATE as usize * 2..].iter().all(|&sample| sample == 0));
+            }
+        }
+        let no_observation = activity("proc.cpu", 65_536.0);
+        assert!(
+            mix(vec![], 100, no_observation)
+                .iter()
+                .all(|&sample| sample == 0)
+        );
+    }
+
+    #[test]
+    fn ambient_mix_has_headroom_and_master_gain() {
+        let input = Activity {
+            read: f64::MAX,
+            write: 0.0,
+            cpu: Some(1.0),
+            rx: 64_000_000.0,
+            tx: 0.0,
+        };
+        let full = mix(vec![], 100, input);
+        let quiet = mix(vec![], 18, input);
+        assert!(full.iter().all(|x| x.unsigned_abs() < 16000));
+        assert!(
+            full.iter()
+                .zip(&quiet)
+                .all(|(&a, &b)| (f32::from(a) * 0.18 - f32::from(b)).abs() < 2.0)
+        );
+        assert!(mix(vec![], 0, input).iter().all(|&sample| sample == 0));
+    }
+
     #[test]
     fn stale_and_muted_packets_cannot_restart_playback() {
         let now = Instant::now();
         let (tx, rx) = bounded(8);
         let bytes = activity("proc.io.write", 8192.0);
-        let mut synth = Synth::new(18);
+        let args = AudioArgs {
+            audio_volume: 18,
+            ..AudioArgs::default()
+        };
+        let mut synth = Mixer::new(MixConfig::new(&args, AudioPreset::Scsi, None));
         for (at, epoch) in [(now - MAX_AGE - TICK, 0), (now, 1), (now, 0)] {
             tx.send(Packet { at, epoch, bytes }).unwrap();
         }
@@ -99,6 +168,9 @@ mod tests {
 struct Activity {
     read: f64,
     write: f64,
+    cpu: Option<f32>,
+    rx: f64,
+    tx: f64,
 }
 
 impl Activity {
@@ -106,12 +178,22 @@ impl Activity {
         let total = match event.category.as_str() {
             "proc.io.read" => &mut self.read,
             "proc.io.write" => &mut self.write,
+            "host.net.rx" => &mut self.rx,
+            "host.net.tx" => &mut self.tx,
+            "host.cpu" if (0.0..=1.0).contains(&event.magnitude) => {
+                self.cpu = Some(event.magnitude as f32);
+                return;
+            }
             _ => return,
         };
         *total = (*total + event.magnitude).min(64.0 * 1024.0 * 1024.0);
     }
 
     fn is_empty(self) -> bool {
+        self.disk_is_empty() && self.cpu.is_none() && self.rx == 0.0 && self.tx == 0.0
+    }
+
+    fn disk_is_empty(self) -> bool {
         self.read == 0.0 && self.write == 0.0
     }
 }
@@ -144,7 +226,7 @@ impl Synth {
     }
 
     fn enqueue(&mut self, bytes: Activity) {
-        if bytes.is_empty() {
+        if bytes.disk_is_empty() {
             return;
         }
         let total = bytes.read + bytes.write;
@@ -202,6 +284,72 @@ impl Synth {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MixConfig {
+    disk: bool,
+    cpu: bool,
+    network: bool,
+    disk_gain: f32,
+    volume: f32,
+    cpu_hold: Duration,
+}
+
+impl MixConfig {
+    fn new(args: &AudioArgs, preset: AudioPreset, interval: Option<Duration>) -> Self {
+        let ambient = preset == AudioPreset::Ambient;
+        let selected = |layer| args.audio_layers.is_empty() || args.audio_layers.contains(&layer);
+        Self {
+            disk: selected(AudioLayer::Disk),
+            cpu: ambient && selected(AudioLayer::Cpu),
+            network: ambient && selected(AudioLayer::Network),
+            disk_gain: if ambient { 0.24 } else { 1.0 },
+            volume: f32::from(args.audio_volume) / 100.0,
+            cpu_hold: interval.map_or(REPLAY_CPU_HOLD, |interval| interval + MAX_AGE * 2),
+        }
+    }
+}
+
+struct Mixer {
+    config: MixConfig,
+    disk: Synth,
+    ambient: Ambient,
+}
+
+impl Mixer {
+    fn new(config: MixConfig) -> Self {
+        Self {
+            config,
+            disk: Synth::new(100),
+            ambient: Ambient::default(),
+        }
+    }
+
+    fn observe(&mut self, activity: Activity, cpu_at: Option<Instant>) {
+        if self.config.disk {
+            self.disk.enqueue(activity);
+        }
+        if self.config.cpu {
+            if let (Some(cpu), Some(at)) = (activity.cpu, cpu_at) {
+                self.ambient.observe_cpu(cpu, at + self.config.cpu_hold);
+            }
+        }
+        if self.config.network {
+            self.ambient.network(activity.rx, activity.tx);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.disk.clear();
+        self.ambient.clear();
+    }
+
+    fn sample(&mut self) -> i16 {
+        let disk = f32::from(self.disk.sample()) / f32::from(i16::MAX);
+        let mixed = disk * self.config.disk_gain + self.ambient.sample();
+        (mixed.clamp(-0.9, 0.9) * self.config.volume * f32::from(i16::MAX)) as i16
+    }
+}
+
 pub(crate) struct Packet {
     at: Instant,
     epoch: u64,
@@ -240,11 +388,14 @@ pub(crate) struct Audio {
     input: Input,
     stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+    preset: AudioPreset,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Audio {
-    pub(crate) fn start(volume: u8) -> Self {
+    pub(crate) fn start(args: &AudioArgs, preset: AudioPreset, interval: Option<Duration>) -> Self {
+        let config = MixConfig::new(args, preset, interval);
         let (queue, rx) = bounded(8);
         let epoch = Arc::new(AtomicU64::new(0));
         let input = Input {
@@ -255,17 +406,26 @@ impl Audio {
         let ready = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker_ready = Arc::clone(&ready);
+        let error = Arc::new(Mutex::new(None));
+        let worker_error = Arc::clone(&error);
         let worker = thread::Builder::new()
-            .name("scsi-audio".into())
+            .name("synesthesia-audio".into())
             .spawn(move || {
-                let _ = playback(volume, &rx, &epoch, &worker_stop, &worker_ready);
+                if let Err(error) = playback(config, &rx, &epoch, &worker_stop, &worker_ready) {
+                    *worker_error.lock().unwrap() = Some(error.to_string());
+                }
                 worker_ready.store(false, Relaxed);
+            })
+            .map_err(|start_error| {
+                *error.lock().unwrap() = Some(start_error.to_string());
             })
             .ok();
         Self {
             input,
             stop,
             ready,
+            error,
+            preset,
             worker,
         }
     }
@@ -278,19 +438,42 @@ impl Audio {
         self.input.epoch.fetch_add(1, Relaxed);
     }
 
-    pub(crate) fn status(&self) -> &'static str {
-        if self
-            .worker
+    pub(crate) fn ready(&self) -> bool {
+        self.ready.load(Relaxed)
+    }
+
+    fn unavailable(&self) -> bool {
+        self.worker
             .as_ref()
             .is_none_or(|worker| worker.is_finished())
-        {
-            "SCSI unavailable"
-        } else if !self.ready.load(Relaxed) {
-            "SCSI starting"
-        } else if self.input.epoch.load(Relaxed) % 2 != 0 {
-            "SCSI muted (m)"
-        } else {
-            "SCSI on (m mute)"
+    }
+
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
+        if self.unavailable() {
+            let error = self.error.lock().unwrap();
+            anyhow::bail!(
+                "audio unavailable on the default ALSA device: {}",
+                error.as_deref().unwrap_or("playback worker exited"),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn status(&self) -> &'static str {
+        match (
+            self.preset,
+            self.unavailable(),
+            self.ready(),
+            self.input.epoch.load(Relaxed) % 2 != 0,
+        ) {
+            (AudioPreset::Scsi, true, _, _) => "SCSI unavailable",
+            (AudioPreset::Scsi, _, false, _) => "SCSI starting",
+            (AudioPreset::Scsi, _, _, true) => "SCSI muted (m)",
+            (AudioPreset::Scsi, _, _, false) => "SCSI on (m mute)",
+            (AudioPreset::Ambient, true, _, _) => "Ambient unavailable",
+            (AudioPreset::Ambient, _, false, _) => "Ambient starting",
+            (AudioPreset::Ambient, _, _, true) => "Ambient muted (m)",
+            (AudioPreset::Ambient, _, _, false) => "Ambient on (m mute)",
         }
     }
 }
@@ -304,8 +487,9 @@ impl Drop for Audio {
     }
 }
 
-fn collect(rx: &Receiver<Packet>, epoch: u64, now: Instant, synth: &mut Synth) {
+fn collect(rx: &Receiver<Packet>, epoch: u64, now: Instant, mixer: &mut Mixer) {
     let mut bytes = Activity::default();
+    let mut cpu_at = None;
     for packet in rx.try_iter().take(8) {
         if epoch % 2 == 0
             && epoch == packet.epoch
@@ -313,13 +497,19 @@ fn collect(rx: &Receiver<Packet>, epoch: u64, now: Instant, synth: &mut Synth) {
         {
             bytes.read += packet.bytes.read;
             bytes.write += packet.bytes.write;
+            bytes.rx += packet.bytes.rx;
+            bytes.tx += packet.bytes.tx;
+            if packet.bytes.cpu.is_some() {
+                bytes.cpu = packet.bytes.cpu;
+                cpu_at = Some(packet.at);
+            }
         }
     }
-    synth.enqueue(bytes);
+    mixer.observe(bytes, cpu_at);
 }
 
 fn playback(
-    volume: u8,
+    config: MixConfig,
     rx: &Receiver<Packet>,
     epoch: &AtomicU64,
     stop: &AtomicBool,
@@ -343,34 +533,38 @@ fn playback(
     let io = pcm.io_i16()?;
     ready.store(true, Relaxed);
 
-    let mut synth = Synth::new(volume);
+    let mut mixer = Mixer::new(config);
     let mut seen_epoch = 0;
     while !stop.load(Relaxed) {
         let now = Instant::now();
         let current_epoch = epoch.load(Relaxed);
         let changed = current_epoch != seen_epoch;
         if changed {
-            synth.pending = 0;
+            mixer.disk.pending = 0;
         }
         let mut samples = [0; BLOCK];
         if changed && current_epoch % 2 != 0 {
             // Fade the active strike in five milliseconds, then retire it.
             for (index, sample) in samples[..BLOCK / 2].iter_mut().enumerate() {
                 *sample =
-                    (f32::from(synth.sample()) * (1.0 - index as f32 / (BLOCK / 2) as f32)) as i16;
+                    (f32::from(mixer.sample()) * (1.0 - index as f32 / (BLOCK / 2) as f32)) as i16;
             }
-            synth.clear();
+            mixer.clear();
         } else {
             if changed {
-                synth.clear();
+                mixer.clear();
             }
-            collect(rx, current_epoch, now, &mut synth);
-            samples.fill_with(|| synth.sample());
+            collect(rx, current_epoch, now, &mut mixer);
+            mixer.ambient.start_block(now);
+            samples.fill_with(|| mixer.sample());
         }
         seen_epoch = current_epoch;
         let mut remaining = &samples[..];
         let wait_started = Instant::now();
         while !remaining.is_empty() && !stop.load(Relaxed) {
+            if wait_started.elapsed() > MAX_AGE {
+                anyhow::bail!("ALSA playback stopped consuming samples");
+            }
             match io.writei(remaining) {
                 Ok(written) if written > 0 => {
                     remaining = &remaining[written..];
@@ -388,9 +582,6 @@ fn playback(
             }
             if epoch.load(Relaxed) != seen_epoch {
                 break;
-            }
-            if wait_started.elapsed() > MAX_AGE {
-                anyhow::bail!("ALSA playback stopped consuming samples");
             }
             match pcm.wait(Some(10)) {
                 Ok(_) => {}

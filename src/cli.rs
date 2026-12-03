@@ -272,17 +272,31 @@ pub struct ReplayArgs {
 
 #[derive(Debug, Default, Args)]
 pub struct AudioArgs {
-    /// Enable procedural storage audio (Linux with scsi-audio). Press m to mute.
+    /// Enable procedural audio (Linux with scsi-audio). Press m to mute.
     #[arg(long, value_enum)]
     pub audio: Option<AudioPreset>,
     /// Playback volume from 0 to 100 percent.
     #[arg(long, requires = "audio", default_value_t = 18, value_parser = clap::value_parser!(u8).range(0..=100))]
     pub audio_volume: u8,
+    /// Play audio in the foreground without creating a terminal interface.
+    #[arg(long, requires = "audio", conflicts_with = "snapshot")]
+    pub audio_only: bool,
+    /// Select ambient layers. Omit to enable disk, CPU, and network.
+    #[arg(long, requires = "audio", value_enum, value_delimiter = ',')]
+    pub audio_layers: Vec<AudioLayer>,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum AudioLayer {
+    Disk,
+    Cpu,
+    Network,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum AudioPreset {
     Scsi,
+    Ambient,
 }
 
 fn positive_f64(value: &str) -> Result<f64, String> {

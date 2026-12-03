@@ -379,7 +379,7 @@ impl ProcTracker {
                 sample.stat.idle_cpu_ticks,
                 &mut self.stats.host_counter_resets,
             );
-            if total_delta > 0 {
+            if total_delta > 0 && sample.stat.idle_cpu_ticks >= last_idle {
                 let busy =
                     (1.0 - idle_delta.min(total_delta) as f64 / total_delta as f64).clamp(0.0, 1.0);
                 self.push_event(
@@ -1115,6 +1115,18 @@ mod tests {
         stalled.stat.idle_cpu_ticks = 8_100;
         let events = tracker.ingest(stalled);
         assert!(events.iter().all(|event| event.category != "host.cpu"));
+    }
+
+    #[test]
+    fn idle_tick_reset_cannot_fabricate_a_saturated_cpu_observation() {
+        let mut tracker = ProcTracker::new(false, 7);
+        tracker.ingest(sample(0.0, Vec::new()));
+        let mut reset = sample(0.25, Vec::new());
+        reset.stat.total_cpu_ticks = 10_400;
+        reset.stat.idle_cpu_ticks = 100;
+        let events = tracker.ingest(reset);
+        assert!(events.iter().all(|event| event.category != "host.cpu"));
+        assert_eq!(tracker.stats().host_counter_resets, 1);
     }
 
     #[test]

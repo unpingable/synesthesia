@@ -39,9 +39,11 @@ pub fn manpage(writer: &mut dyn Write) -> io::Result<()> {
     )]);
     policy.control("SH", ["PROCESS AND REPLAY AUDIO"]);
     policy.text([roman(
-        "Linux builds with the scsi-audio feature can sonify accounted process storage \
-         byte deltas in interactive proc and replay sessions. Press m to mute or unmute. \
-         Output uses the default ALSA device. Snapshots and redirected output stay silent.",
+        "Linux builds with the scsi-audio feature can sonify disk activity, host CPU and \
+         network observations in proc and replay sessions. Press m to mute or unmute \
+         in the terminal. Audio-only runs without a terminal, uses the default ALSA \
+         playback device, and exits on SIGINT, SIGTERM or playback failure. Snapshots \
+         and redirected output are silent unless audio-only is selected.",
     )]);
     let proc = command.find_subcommand("proc").expect("proc subcommand");
     for arg in proc
@@ -68,6 +70,7 @@ pub fn manpage(writer: &mut dyn Write) -> io::Result<()> {
         "synesthesia demo",
         "synesthesia proc",
         "synesthesia proc --audio scsi",
+        "synesthesia proc --audio ambient --audio-only --audio-layers cpu,network",
         "synesthesia doctor --format json",
         "synesthesia replay incident.ndjson --speed 0.2",
         "sudo synesthesia ebpf scheduler",
@@ -152,7 +155,13 @@ mod tests {
             assert!(output.contains(command), "man page omitted {command}");
         }
         assert!(output.contains("PROCESS AND REPLAY AUDIO"));
-        assert!(output.contains(r"\-\-audio\-volume"));
+        for option in [
+            r"\-\-audio\-volume",
+            r"\-\-audio\-only",
+            r"\-\-audio\-layers",
+        ] {
+            assert!(output.contains(option));
+        }
         assert!(output.contains("never invokes sudo"));
         assert!(output.contains("Apache License 2.0"));
         assert!(!output.contains('\u{1b}'));

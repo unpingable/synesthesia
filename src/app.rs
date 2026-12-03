@@ -1,7 +1,7 @@
 use std::{
     io::{self, BufReader, IsTerminal},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -13,8 +13,8 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
 use crate::{
     cli::{
-        AudioArgs, DemoArgs, DisplayMode, InputFormat, ParticleMode, ProcArgs, ReplayArgs,
-        SchedulerArgs, StdinArgs, TcpArgs, Theme, ViewKind, VisualArgs,
+        AudioArgs, AudioLayer, AudioPreset, DemoArgs, DisplayMode, InputFormat, ParticleMode,
+        ProcArgs, ReplayArgs, SchedulerArgs, StdinArgs, TcpArgs, Theme, ViewKind, VisualArgs,
     },
     flight_runtime::FlightRuntime,
     ingestion::{Ingress, event_buffer},
@@ -86,7 +86,8 @@ struct ProducerStats {
     proc_unreadable: AtomicU64,
     proc_vanished: AtomicU64,
     proc_source_dropped: AtomicU64,
-    proc_failed: AtomicBool,
+    producer_error: Mutex<Option<anyhow::Error>>,
+    replay_finished: AtomicBool,
 }
 
 pub fn run_demo(args: DemoArgs) -> Result<()> {
@@ -113,6 +114,14 @@ pub fn run_stdin(args: StdinArgs) -> Result<()> {
 }
 
 pub fn run_replay(args: ReplayArgs) -> Result<()> {
+    validate_audio(&args.audio)?;
+    if args.audio.audio_only {
+        if !std::fs::metadata(&args.path)?.is_file() {
+            anyhow::bail!("audio-only replay requires a regular NDJSON recording file");
+        }
+        let replay = ReplaySource::open(&args.path, args.speed)?;
+        return run_audio_only(Producer::Replay { replay }, &args.audio, None);
+    }
     if args.visual.snapshot || !io::stdout().is_terminal() {
         return snapshot_replay(args);
     }
@@ -129,28 +138,122 @@ pub fn run_proc(args: ProcArgs) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
+        validate_audio(&args.audio)?;
         let source = crate::source::procfs::LiveProcSource::new(
             args.pid,
             args.anonymize,
             session_seed(),
             args.net_interface.clone(),
         );
-        if args.visual.snapshot || !io::stdout().is_terminal() {
+        if !args.audio.audio_only && (args.visual.snapshot || !io::stdout().is_terminal()) {
             return snapshot_proc(source, args);
         }
-        let visual = args.visual.clone();
-        let recorder = args.record.as_deref().map(Recorder::create).transpose()?;
-        run_interactive_with_audio(
-            Producer::Proc {
-                source,
-                interval: args.interval,
-                recorder,
-            },
-            visual,
-            None,
-            args.audio,
-        )
+        let producer = Producer::Proc {
+            source,
+            interval: args.interval,
+            recorder: None,
+        };
+        if args.audio.audio_only {
+            return run_audio_only(producer, &args.audio, args.record.as_deref());
+        }
+        let producer = with_process_recorder(producer, args.record.as_deref())?;
+        run_interactive_with_audio(producer, args.visual, None, args.audio)
     }
+}
+
+fn validate_audio(args: &AudioArgs) -> Result<()> {
+    if args.audio == Some(AudioPreset::Scsi)
+        && args
+            .audio_layers
+            .iter()
+            .any(|layer| *layer != AudioLayer::Disk)
+    {
+        anyhow::bail!(
+            "the scsi preset supports only the disk layer; use --audio ambient for CPU or network"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "scsi-audio"))]
+fn start_audio(producer: &Producer, args: &AudioArgs) -> Option<crate::audio::Audio> {
+    let interval = match producer {
+        Producer::Proc { interval, .. } => Some(*interval),
+        _ => None,
+    };
+    args.audio
+        .map(|preset| crate::audio::Audio::start(args, preset, interval))
+}
+
+#[cfg(target_os = "linux")]
+fn with_process_recorder(
+    mut producer: Producer,
+    path: Option<&std::path::Path>,
+) -> Result<Producer> {
+    if let Producer::Proc { recorder, .. } = &mut producer {
+        *recorder = path.map(Recorder::create).transpose()?;
+    }
+    Ok(producer)
+}
+
+#[cfg(not(all(target_os = "linux", feature = "scsi-audio")))]
+fn run_audio_only(
+    _producer: Producer,
+    _args: &AudioArgs,
+    _record: Option<&std::path::Path>,
+) -> Result<()> {
+    anyhow::bail!("audio-only operation requires a Linux build with the scsi-audio feature");
+}
+
+#[cfg(all(target_os = "linux", feature = "scsi-audio"))]
+fn run_audio_only(
+    producer: Producer,
+    args: &AudioArgs,
+    record: Option<&std::path::Path>,
+) -> Result<()> {
+    let termination = TerminationFlag::register()?;
+    let audio = start_audio(&producer, args).expect("audio-only requires a preset");
+    while !audio.ready() {
+        if termination.requested() {
+            return Ok(());
+        }
+        audio.check()?;
+        thread::sleep(Duration::from_millis(20));
+    }
+    let producer = with_process_recorder(producer, record)?;
+    let stats = Arc::new(ProducerStats::default());
+    let worker = spawn_producer(producer, None, Arc::clone(&stats), Some(audio.input()));
+    let mut replay_ended = None;
+    let replay_tail = if args.audio == Some(AudioPreset::Scsi) {
+        Duration::from_millis(350)
+    } else {
+        Duration::from_millis(2200)
+    };
+    while !termination.requested() {
+        audio.check()?;
+        if let Some(error) = stats.producer_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        if stats.replay_finished.load(Ordering::Acquire) {
+            if replay_ended.get_or_insert_with(Instant::now).elapsed() >= replay_tail {
+                break;
+            }
+        } else if worker.join.as_ref().is_some_and(|join| join.is_finished()) {
+            // The producer publishes completion or its error before exiting.
+            if let Some(error) = stats.producer_error.lock().unwrap().take() {
+                return Err(error);
+            }
+            if !stats.replay_finished.load(Ordering::Acquire) {
+                anyhow::bail!("the audio telemetry producer exited unexpectedly");
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(worker);
+    if let Some(error) = stats.producer_error.lock().unwrap().take() {
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn run_scheduler(args: SchedulerArgs) -> Result<()> {
@@ -451,17 +554,15 @@ fn run_interactive_with_audio(
     let (ingress, buffer) = event_buffer(CHANNEL_CAPACITY);
     let producer_stats = Arc::new(ProducerStats::default());
     #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
-    let audio = audio.audio.map(|preset| match preset {
-        crate::cli::AudioPreset::Scsi => crate::scsi::Audio::start(audio.audio_volume),
-    });
+    let audio = start_audio(&producer, &audio);
     #[cfg(not(all(target_os = "linux", feature = "scsi-audio")))]
     let audio_requested = audio.audio.is_some();
     let _producer_guard = spawn_producer(
         producer,
-        ingress,
+        Some(ingress),
         Arc::clone(&producer_stats),
         #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
-        audio.as_ref().map(crate::scsi::Audio::input),
+        audio.as_ref().map(crate::audio::Audio::input),
     );
 
     let mut session = TerminalSession::enter()?;
@@ -501,10 +602,8 @@ fn run_interactive_with_audio(
                     break;
                 }
             }
-            if producer_stats.proc_failed.load(Ordering::Acquire) {
-                return Err(anyhow::anyhow!(
-                    "the proc activity sampler stopped because /proc host state could not be read or parsed"
-                ));
+            if let Some(error) = producer_stats.producer_error.lock().unwrap().take() {
+                return Err(error);
             }
             let frame_started = Instant::now();
             let now = started.elapsed().as_secs_f64();
@@ -542,10 +641,10 @@ fn run_interactive_with_audio(
                     })
                 },
                 #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
-                audio: audio.as_ref().map(crate::scsi::Audio::status),
+                audio: audio.as_ref().map(crate::audio::Audio::status),
                 #[cfg(not(all(target_os = "linux", feature = "scsi-audio")))]
                 audio: audio_requested
-                    .then_some("SCSI unavailable (build with scsi-audio on Linux)"),
+                    .then_some("Audio unavailable (build with scsi-audio on Linux)"),
                 particles: state.particles,
                 help: state.help,
             };
@@ -690,24 +789,29 @@ impl Drop for ProducerGuard {
 
 fn spawn_producer(
     producer: Producer,
-    ingress: Ingress,
+    ingress: Option<Ingress>,
     stats: Arc<ProducerStats>,
-    #[cfg(all(target_os = "linux", feature = "scsi-audio"))] audio: Option<crate::scsi::Input>,
+    #[cfg(all(target_os = "linux", feature = "scsi-audio"))] audio: Option<crate::audio::Input>,
 ) -> ProducerGuard {
     let stop = Arc::new(AtomicBool::new(false));
-    #[cfg(target_os = "linux")]
     let worker_stop = Arc::clone(&stop);
     let needs_join = match &producer {
+        Producer::Replay { .. } => ingress.is_none(),
         #[cfg(target_os = "linux")]
         Producer::Proc { .. } => true,
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         Producer::Scheduler { .. } | Producer::Tcp { .. } => true,
         _ => false,
     };
+    let submit = move |incoming| {
+        ingress
+            .as_ref()
+            .is_none_or(|ingress| ingress.submit(incoming))
+    };
     let join = thread::spawn(move || match producer {
         Producer::Demo { seed } => {
             for generated in DemoSource::new(seed) {
-                if !ingress.submit(generated) {
+                if !submit(generated) {
                     thread::yield_now();
                 }
                 thread::sleep(Duration::from_millis(24));
@@ -731,7 +835,7 @@ fn spawn_producer(
                         if let Some(recorder) = &mut recorder {
                             let _ = recorder.record(&incoming);
                         }
-                        ingress.submit(incoming);
+                        submit(incoming);
                     }
                     Ok(None) | Err(_) => break,
                 }
@@ -749,21 +853,33 @@ fn spawn_producer(
         Producer::Replay { mut replay } => {
             #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
             let mut activity = None;
-            while let Ok(Some((delay, incoming))) = replay.next_timed() {
+            while !worker_stop.load(Ordering::Acquire) {
+                let (delay, incoming) = match replay.next_timed() {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break,
+                    Err(error) => {
+                        *stats.producer_error.lock().unwrap() =
+                            Some(error.context("replay source failed"));
+                        break;
+                    }
+                };
                 #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
                 if !delay.is_zero() {
                     if let (Some(audio), Some(batch)) = (&audio, activity.take()) {
                         audio.submit(batch);
                     }
                 }
-                thread::sleep(delay);
+                interruptible_sleep(delay, &worker_stop);
+                if worker_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 #[cfg(all(target_os = "linux", feature = "scsi-audio"))]
                 if let Some(audio) = &audio {
                     activity
                         .get_or_insert_with(|| audio.batch())
                         .observe(&incoming);
                 }
-                ingress.submit(incoming);
+                submit(incoming);
                 stats
                     .malformed
                     .store(replay.stats().malformed, Ordering::Relaxed);
@@ -772,6 +888,7 @@ fn spawn_producer(
             if let (Some(audio), Some(batch)) = (&audio, activity) {
                 audio.submit(batch);
             }
+            stats.replay_finished.store(true, Ordering::Release);
         }
         #[cfg(target_os = "linux")]
         Producer::Proc {
@@ -783,20 +900,24 @@ fn spawn_producer(
                 .proc_interval_ms
                 .store(interval.as_millis() as u64, Ordering::Relaxed);
             let started = Instant::now();
-            while !worker_stop.load(Ordering::Acquire) {
+            'sampling: while !worker_stop.load(Ordering::Acquire) {
                 match source.sample(started.elapsed().as_secs_f64()) {
                     Ok(events) => {
                         #[cfg(feature = "scsi-audio")]
-                        let mut activity = audio.as_ref().map(crate::scsi::Input::batch);
+                        let mut activity = audio.as_ref().map(crate::audio::Input::batch);
                         for incoming in events {
                             #[cfg(feature = "scsi-audio")]
                             if let Some(batch) = &mut activity {
                                 batch.observe(&incoming);
                             }
                             if let Some(recorder) = &mut recorder {
-                                let _ = recorder.record(&incoming);
+                                if let Err(error) = recorder.record(&incoming) {
+                                    *stats.producer_error.lock().unwrap() =
+                                        Some(error.context("could not write process recording"));
+                                    break 'sampling;
+                                }
                             }
-                            ingress.submit(incoming);
+                            submit(incoming);
                         }
                         #[cfg(feature = "scsi-audio")]
                         if let (Some(audio), Some(batch)) = (&audio, activity) {
@@ -804,15 +925,21 @@ fn spawn_producer(
                         }
                         update_proc_stats(&stats, interval, source.stats());
                     }
-                    Err(_) => {
-                        stats.proc_failed.store(true, Ordering::Release);
+                    Err(error) => {
+                        *stats.producer_error.lock().unwrap() =
+                            Some(anyhow::Error::new(error).context("process sampler failed"));
                         break;
                     }
                 }
                 interruptible_sleep(interval, &worker_stop);
             }
             if let Some(recorder) = recorder {
-                let _ = recorder.finish();
+                if let Err(error) = recorder.finish() {
+                    let _ =
+                        stats.producer_error.lock().unwrap().get_or_insert_with(|| {
+                            error.context("could not close process recording")
+                        });
+                }
             }
         }
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -840,7 +967,7 @@ fn spawn_producer(
                             if let Some(recorder) = &mut recorder {
                                 let _ = recorder.record(&incoming);
                             }
-                            ingress.submit(incoming);
+                            submit(incoming);
                         }
                     }
                     Ok(None) => {}
@@ -883,7 +1010,7 @@ fn spawn_producer(
                             if let Some(recorder) = &mut recorder {
                                 let _ = recorder.record(&incoming);
                             }
-                            ingress.submit(incoming);
+                            submit(incoming);
                         }
                     }
                     Ok(None) => {}
@@ -945,7 +1072,6 @@ fn update_proc_stats(
         .store(status.source_dropped, Ordering::Relaxed);
 }
 
-#[cfg(target_os = "linux")]
 fn interruptible_sleep(duration: Duration, stop: &AtomicBool) {
     let deadline = Instant::now() + duration;
     while !stop.load(Ordering::Acquire) {

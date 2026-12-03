@@ -171,40 +171,78 @@ producer owns those.
 
 Wireshark is analysis. This is the hallucination layer.
 
-## SCSI drive sonification
+## Ambient and SCSI sonification
 
-On Linux, build with `scsi-audio` to hear process storage activity through the
-default ALSA playback device. Building that feature requires `pkg-config` and
-ALSA development headers (`libasound2-dev` on Debian or Ubuntu). The resulting
-binary uses `libasound.so.2` at runtime. The default build has no audio
-dependency.
+On Linux, build with the optional `scsi-audio` feature. It requires
+`pkg-config` and ALSA development headers (`libasound2-dev` on Debian or
+Ubuntu). The resulting binary uses `libasound.so.2` and the default ALSA
+playback device. The default build has no audio dependency.
 
 ```sh
 cargo build --release --locked --features scsi-audio
-./target/release/synesthesia proc --audio scsi --audio-volume 18
-./target/release/synesthesia proc --audio scsi --pid 1234 --record proc-session.ndjson
-./target/release/synesthesia replay proc-session.ndjson --audio scsi
+./target/release/synesthesia proc --audio ambient
+./target/release/synesthesia proc --audio ambient --audio-only --audio-layers disk,cpu,network
+./target/release/synesthesia proc --audio scsi --audio-only --record proc-session.ndjson
+./target/release/synesthesia replay proc-session.ndjson --audio ambient --audio-only
 ```
 
-Replace `1234` with the process ID you want to hear. Press **m** to mute or
-unmute, or omit `--audio` for a silent session. Volume defaults to 18 percent
-and accepts 0–100. Space pauses the visualization. Audio stays silent in
-snapshot or redirected-output mode. If the default playback device cannot open
-or stops responding, the terminal status shows **SCSI unavailable** and
-visualization and recording continue.
+Omit `--audio` for the silent visual experience. In a terminal, press **m**
+to mute or unmute and **q** to quit. Space pauses the visualization. Use
+`--audio-volume 0–100` to set the master volume (default 18). An explicit
+`--audio-only` runs in the foreground without terminal input or rendering.
+Stop it with Ctrl-C or SIGTERM. Replay takes a regular NDJSON file and exits
+when the recording and its short audio tail end. Snapshots and redirected
+output stay silent unless you explicitly choose audio-only operation.
+A playback failure exits audio-only operation with a diagnostic. An
+interactive session shows the failure in its status line and continues
+visualizing and recording.
 
-The higher read clacks and lower write knocks are short, damped resonances
-generated from the same byte deltas the process view records. Bigger deltas
-produce denser, stronger bursts up to a fixed limit. The first sample
-establishes a baseline. Idle, unreadable counters, resets, and vanished
-processes produce no new strikes. The process status still reports sampling
-loss. Old audio expires, and muting clears pending strikes.
+Ambient enables disk, CPU, and network by default. Use a comma-separated
+`--audio-layers` list to choose a subset. The standalone SCSI preset uses the
+same disk voice at its original level. The ambient mix lowers it under a
+soft CPU bed and sparse network pulses.
 
-Linux accounts these bytes to processes. The sound cannot identify a physical
-device, measure seek locality or queue depth, or reliably distinguish sequential
-from random access. Use `--pid` to isolate a process. Older NDJSON recordings
-with `proc.io.read` or `proc.io.write` events can use the same sound, with
-replay speed controlling event timing.
+- **Disk** uses accounted process read/write byte deltas. The first sample
+  establishes a baseline, and reads tick higher than writes. These counters
+  cannot identify drives, seek locality, or physical queue depth. Use
+  `--pid` to scope disk activity to one process.
+- **CPU** uses host utilization, even with `--pid`. The tone swells and
+  recedes as utilization changes and fades when samples expire.
+- **Network** uses directional host byte deltas from the configured network
+  interfaces. Small deltas are quiet and larger bursts produce short pulses.
+  This layer does not measure packet loss.
+
+Replay supports existing normalized recordings and uses their playback
+timing. Layers lacking corresponding observations remain silent. Muting
+clears pending strikes and fades the current mix. Memory, process lifecycle,
+scheduler, and TCP layers are future work, along with the Vintage Workstation,
+Ambient Modular, Industrial, and Spacecraft palettes.
+
+### Run as a systemd user service
+
+Use this optional unit from a logged-in Linux desktop whose user session has
+access to the default ALSA device. First install the audio-enabled binary
+with `install -Dm755 target/release/synesthesia ~/.local/bin/synesthesia`.
+Save the unit as `~/.config/systemd/user/synesthesia-ambient.service`.
+
+```ini
+[Unit]
+Description=Synesthesia ambient system sonification
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/synesthesia proc --audio ambient --audio-only --audio-volume 12
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user start synesthesia-ambient
+systemctl --user stop synesthesia-ambient
+```
+
+The unit is manually started. Use
+`journalctl --user -u synesthesia-ambient` to inspect playback diagnostics.
 
 ## Experimental Linux scheduler source
 
